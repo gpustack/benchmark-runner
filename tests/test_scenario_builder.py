@@ -26,6 +26,8 @@ def test_sharegpt_options_reach_dataset_preparation(monkeypatch):
             outputs=("bench.dual_json",),
             profile="constant",
             rate=[2.0],
+            processor="org/qwen4",
+            processor_args={"trust_remote_code": True, "revision": "v1"},
             sharegpt_input_min=256,
             sharegpt_input_max=2048,
             sharegpt_max_output_tokens=128,
@@ -34,6 +36,7 @@ def test_sharegpt_options_reach_dataset_preparation(monkeypatch):
     assert seen["input_min"] == 256
     assert seen["input_max"] == 2048
     assert seen["output_tokens"] == 128
+    assert seen["processor_args"] == {"trust_remote_code": True, "revision": "v1"}
 
 
 def base_kwargs(**extra):

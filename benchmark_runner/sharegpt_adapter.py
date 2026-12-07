@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from typing import Any
 from benchmark_runner.sharegpt_to_guidellm import convert_sharegpt_to_guidellm
 
 
@@ -21,24 +22,26 @@ class ShareGPTAdapter:
         input_min: int | None = None,
         input_max: int | None = None,
         output_tokens: int | None = None,
+        processor_args: dict[str, Any] | None = None,
     ) -> list[str]:
         source_path = Path(source)
         if max_items is not None:
             max_items = int(max_items * 1.2)  # Convert more
 
         stat = source_path.stat()
+        cache_payload: list[Any] = [
+            str(source_path.resolve()),
+            stat.st_size,
+            stat.st_mtime_ns,
+            tokenizer,
+            input_min,
+            input_max,
+            output_tokens,
+        ]
+        if processor_args:
+            cache_payload.append(json.dumps(processor_args, sort_keys=True))
         cache_key = hashlib.sha256(
-            json.dumps(
-                [
-                    str(source_path.resolve()),
-                    stat.st_size,
-                    stat.st_mtime_ns,
-                    tokenizer,
-                    input_min,
-                    input_max,
-                    output_tokens,
-                ]
-            ).encode("utf-8")
+            json.dumps(cache_payload).encode("utf-8")
         ).hexdigest()[:16]
         output = source_path.parent / f"converted_{source_path.stem}_{cache_key}.jsonl"
         metadata = output.with_suffix(".meta.json")
@@ -64,6 +67,7 @@ class ShareGPTAdapter:
                 input_min=input_min,
                 input_max=input_max,
                 output_tokens=output_tokens,
+                processor_args=processor_args,
             )
             os.replace(temp_output, output)
             metadata.write_text(
@@ -90,6 +94,7 @@ def prepare_datasets(
     input_min: int | None = None,
     input_max: int | None = None,
     output_tokens: int | None = None,
+    processor_args: dict[str, Any] | None = None,
 ) -> list[str]:
     prepared = []
 
@@ -104,6 +109,7 @@ def prepare_datasets(
                         input_min=input_min,
                         input_max=input_max,
                         output_tokens=output_tokens,
+                        processor_args=processor_args,
                     )
                 )
                 break

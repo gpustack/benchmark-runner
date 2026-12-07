@@ -1360,6 +1360,7 @@ def run(**kwargs):  # noqa: C901
                 warm_items = max(
                     min_requests, round(upper_bound * cfg.resolved_multiplier)
                 )
+            processor_args = kwargs.get("processor_args")
             prepare_datasets(
                 data_sources,
                 tokenizer=str(kwargs.get("processor") or ""),
@@ -1367,6 +1368,9 @@ def run(**kwargs):  # noqa: C901
                 input_min=input_min,
                 input_max=input_max,
                 output_tokens=kwargs.get("sharegpt_max_output_tokens"),
+                processor_args=(
+                    processor_args if isinstance(processor_args, dict) else None
+                ),
             )
         _log(
             f"Auto-tune ramp: axis={axis} target={cfg.target} "
