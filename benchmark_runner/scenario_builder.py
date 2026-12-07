@@ -137,6 +137,7 @@ def _build_data(
     input_min: int | None = None,
     input_max: int | None = None,
     output_tokens: int | None = None,
+    processor_args: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Build ``spec.data`` (a list of DataArgs dicts) from --data / --data-args."""
     extra: dict[str, Any] = {}
@@ -163,6 +164,7 @@ def _build_data(
                 input_min=input_min,
                 input_max=input_max,
                 output_tokens=output_tokens,
+                processor_args=processor_args,
             )
             for src in prepared:
                 result.append(_wrap_file_source(src, extra))
@@ -314,6 +316,7 @@ def build_scenario_args(kwargs: dict[str, Any]) -> BenchmarkScenario:  # noqa: C
         input_min=kwargs.pop("sharegpt_input_min", None),
         input_max=kwargs.pop("sharegpt_input_max", None),
         output_tokens=kwargs.pop("sharegpt_max_output_tokens", None),
+        processor_args=processor_args if isinstance(processor_args, dict) else None,
     )
     if data:
         spec["data"] = data

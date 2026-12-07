@@ -5,7 +5,7 @@ import argparse
 import json
 import logging
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
@@ -25,11 +25,19 @@ logger.setLevel(logging.INFO)
 # -------------------------
 
 
-def load_tokenizer(tokenizer_name: str) -> PreTrainedTokenizerBase:
+def load_tokenizer(
+    tokenizer_name: str,
+    processor_args: dict[str, Any] | None = None,
+) -> PreTrainedTokenizerBase:
+    kwargs: dict[str, Any] = {
+        "use_fast": True,
+        "trust_remote_code": True,
+    }
+    if processor_args:
+        kwargs.update(processor_args)
     tokenizer = AutoTokenizer.from_pretrained(
         tokenizer_name,
-        use_fast=True,
-        trust_remote_code=True,
+        **kwargs,
     )
     return tokenizer
 
@@ -130,6 +138,7 @@ def convert_sharegpt_to_guidellm(
     input_min: int | None = None,
     input_max: int | None = None,
     output_tokens: int | None = None,
+    processor_args: dict[str, Any] | None = None,
 ) -> dict:
     """
     Convert ShareGPT dataset to guidellm-compatible format.
@@ -138,7 +147,11 @@ def convert_sharegpt_to_guidellm(
     logger.info("Preparing ShareGPT dataset")
     logger.info(f"Loading tokenizer: {tokenizer_name}")
 
-    tokenizer = load_tokenizer(tokenizer_name)
+    tokenizer = (
+        load_tokenizer(tokenizer_name, processor_args=processor_args)
+        if processor_args is not None
+        else load_tokenizer(tokenizer_name)
+    )
     records = []
     written = 0
     skipped = 0
