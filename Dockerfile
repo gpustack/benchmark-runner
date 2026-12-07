@@ -163,11 +163,19 @@ RUN --mount=type=cache,target=/root/.cache \
     uv pip install --extra-index-url https://download.pytorch.org/whl/cpu/ \
         ${WHEEL_PACKAGE}
 
+    # Required by custom tokenizers whose modules statically import xgrammar
+    # (e.g. Qwen4's tokenization_qwen4.py, gpustack#7001). Install with --no-deps
+    # alongside apache-tvm-ffi so triton (~272 MB) is not pulled into this CPU-only image.
+    uv pip install --no-deps \
+        xgrammar \
+        apache-tvm-ffi
+
     python hack/apply_guidellm_backport.py
 
     # Review
     uv pip tree \
         --package benchmark-runner
+    python -c "from xgrammar import TokenizerInfo"
     benchmark-runner --version
 
     # Cleanup
