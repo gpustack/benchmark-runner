@@ -65,6 +65,50 @@ def test_processor_args_reach_each_run(monkeypatch, tmp_path, mode, expected_run
         assert tokenizer.load_kwargs == {"trust_remote_code": True}
 
 
+def test_auto_tune_sharegpt_warmup_forwards_processor_args(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_prepare_datasets(data, **kwargs):
+        seen["data"] = data
+        seen.update(kwargs)
+        return data
+
+    async def fake_run_ramp(cfg, **kwargs):
+        return _fake_outcome(cfg)
+
+    monkeypatch.setattr(main, "prepare_datasets", fake_prepare_datasets)
+    monkeypatch.setattr(main, "run_ramp", fake_run_ramp)
+
+    sharegpt = tmp_path / "sharegpt.json"
+    sharegpt.write_text("[]", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        cli,
+        [
+            "benchmark",
+            "run",
+            "--target",
+            "http://127.0.0.1:8000",
+            "--processor",
+            "org/qwen4",
+            "--processor-args",
+            '{"trust_remote_code": true, "revision": "v1"}',
+            "--data",
+            str(sharegpt),
+            "--output-dir",
+            str(tmp_path),
+            "--auto-tune",
+            "--no-probe-saturation",
+            "--max-points",
+            "1",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen["tokenizer"] == "org/qwen4"
+    assert seen["processor_args"] == {"trust_remote_code": True, "revision": "v1"}
+
+
 def test_auto_tune_rejects_explicit_profile():
     result = CliRunner().invoke(
         cli, ["benchmark", "run", "--auto-tune", "--profile", "constant"]

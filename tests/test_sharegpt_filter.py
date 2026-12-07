@@ -104,3 +104,86 @@ def test_cache_separates_filters_and_grows_when_more_samples_are_needed(
         str(source), tokenizer="fake-tokenizer", max_items=1, input_max=2
     )[0]
     assert other != first
+
+
+def test_load_tokenizer_defaults_and_processor_args_overrides(monkeypatch):
+    calls = []
+
+    def fake_from_pretrained(name, **kwargs):
+        calls.append((name, kwargs))
+        return Tokenizer()
+
+    monkeypatch.setattr(
+        sharegpt_to_guidellm.AutoTokenizer, "from_pretrained", fake_from_pretrained
+    )
+
+    sharegpt_to_guidellm.load_tokenizer("org/model")
+    sharegpt_to_guidellm.load_tokenizer(
+        "org/model",
+        processor_args={
+            "trust_remote_code": False,
+            "revision": "main",
+            "subfolder": "tok",
+        },
+    )
+
+    assert calls == [
+        ("org/model", {"use_fast": True, "trust_remote_code": True}),
+        (
+            "org/model",
+            {
+                "use_fast": True,
+                "trust_remote_code": False,
+                "revision": "main",
+                "subfolder": "tok",
+            },
+        ),
+    ]
+
+
+def test_sharegpt_adapter_forwards_processor_args_and_keys_cache(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_load_tokenizer(name, processor_args=None):
+        seen.append((name, processor_args))
+        return Tokenizer()
+
+    monkeypatch.setattr(sharegpt_to_guidellm, "load_tokenizer", fake_load_tokenizer)
+    source = _source(tmp_path)
+    adapter = ShareGPTAdapter()
+
+    default_out = adapter.prepare(
+        str(source), tokenizer="org/model", max_items=2, processor_args=None
+    )[0]
+    empty_args_out = adapter.prepare(
+        str(source), tokenizer="org/model", max_items=2, processor_args={}
+    )[0]
+    assert empty_args_out == default_out
+
+    rev_a_1 = adapter.prepare(
+        str(source),
+        tokenizer="org/model",
+        max_items=2,
+        processor_args={"revision": "v1", "use_fast": False},
+    )[0]
+    rev_a_2 = adapter.prepare(
+        str(source),
+        tokenizer="org/model",
+        max_items=2,
+        processor_args={"use_fast": False, "revision": "v1"},
+    )[0]
+    rev_b = adapter.prepare(
+        str(source),
+        tokenizer="org/model",
+        max_items=2,
+        processor_args={"revision": "v2"},
+    )[0]
+
+    assert rev_a_1 != default_out
+    assert rev_a_2 == rev_a_1
+    assert rev_b != rev_a_1
+    assert seen == [
+        ("org/model", None),
+        ("org/model", {"revision": "v1", "use_fast": False}),
+        ("org/model", {"revision": "v2"}),
+    ]
