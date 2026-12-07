@@ -27,6 +27,9 @@ dependencies = [
     # Required by some models' tokenizers (e.g. Kimi-K2) for synthetic_text
     # dataset deserialization. Not pulled in transitively by guidellm. (#5689)
     "tiktoken",
+    # Required by SentencePiece-based tokenizers (e.g. Llama/Gemma/T5 variants).
+    # Lightweight (~1.6 MB) with no transitive deps; avoids #5689/#7001-class failures.
+    "sentencepiece",
 ]
 
 [dependency-groups]
