@@ -171,6 +171,7 @@ name = "benchmark-runner"
 version = "0.0.0"
 source = { editable = "." }
 dependencies = [
+    { name = "aiohttp" },
     { name = "guidellm" },
     { name = "sentencepiece" },
     { name = "tiktoken" },
@@ -187,6 +188,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp" },
     { name = "guidellm", specifier = "==0.7.3" },
     { name = "sentencepiece" },
     { name = "tiktoken" },
