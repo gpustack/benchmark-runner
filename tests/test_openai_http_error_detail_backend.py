@@ -1,8 +1,10 @@
 import asyncio
+import json
 from types import SimpleNamespace
 
 import httpx
 import pytest
+from guidellm.backends.openai.http import OpenAIHTTPBackend
 from guidellm.schemas import (
     GenerationRequest,
     GenerationRequestArguments,
@@ -438,3 +440,219 @@ def test_gap_sum_telescopes_to_the_decode_window(monkeypatch):
     )
 
     assert sum(gaps) == pytest.approx(decode_window_ms)
+
+
+def test_resolve_streaming_strips_continuous_usage_stats_on_400_and_remembers(
+    monkeypatch,
+):
+    """A server rejecting vLLM's ``continuous_usage_stats`` triggers one retry with
+    standard ``include_usage`` preserved, resets ``request_start``, and subsequent
+    requests prepared by the same backend omit the field up front."""
+    seen_payloads: list[dict] = []
+    clock_values = [10.0, 20.0, 30.0, 40.0]
+
+    def next_time() -> float:
+        return clock_values.pop(0) if clock_values else 50.0
+
+    monkeypatch.setattr(
+        "benchmark_runner.openai_http_error_detail_backend.time",
+        SimpleNamespace(time=next_time),
+    )
+
+    async def transport(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(payload)
+        stream_opts = payload.get("stream_options") or {}
+        if "continuous_usage_stats" in stream_opts:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": (
+                            "Unsupported parameter: "
+                            "stream_options.continuous_usage_stats"
+                        ),
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            content=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+        )
+
+    backend = _started_backend(httpx.MockTransport(transport))
+
+    async def fake_base_prepare(self, request, history=None):
+        body = {
+            "model": "m",
+            "stream": True,
+            "stream_options": {
+                "include_usage": True,
+                "continuous_usage_stats": True,
+            },
+        }
+        return (
+            _RecordingHandler(),
+            GenerationRequestArguments(body=body),
+            {
+                "method": "POST",
+                "url": "http://localhost:8000/v1/chat/completions",
+                "json": dict(body, stream_options=dict(body["stream_options"])),
+            },
+        )
+
+    monkeypatch.setattr(
+        OpenAIHTTPBackend, "_prepare_resolve_request", fake_base_prepare
+    )
+
+    async def run():
+        try:
+            info1 = RequestInfo(request_id="req-1")
+            h1, args1, kw1 = await backend._prepare_resolve_request(GenerationRequest())
+            await _drain(
+                backend._resolve_streaming(GenerationRequest(), info1, h1, args1, kw1)
+            )
+
+            info2 = RequestInfo(request_id="req-2")
+            h2, args2, kw2 = await backend._prepare_resolve_request(GenerationRequest())
+            await _drain(
+                backend._resolve_streaming(GenerationRequest(), info2, h2, args2, kw2)
+            )
+            return info1, args1, info2, args2
+        finally:
+            await backend._async_client.aclose()
+
+    info1, args1, _info2, args2 = asyncio.run(run())
+
+    assert len(seen_payloads) == 3
+    assert seen_payloads[0]["stream_options"] == {
+        "include_usage": True,
+        "continuous_usage_stats": True,
+    }
+    assert seen_payloads[1]["stream_options"] == {"include_usage": True}
+    assert seen_payloads[2]["stream_options"] == {"include_usage": True}
+    assert args1.body["stream_options"] == {"include_usage": True}
+    assert args2.body["stream_options"] == {"include_usage": True}
+    # Failed 400 probe started at 10.0; retry must re-stamp request_start to 20.0.
+    assert info1.timings.request_start == pytest.approx(20.0)
+    assert backend._strip_continuous_usage_stats is True
+
+
+def test_resolve_streaming_strips_sole_continuous_usage_stats_on_422():
+    """HTTP 422 rejecting ``continuous_usage_stats`` drops ``stream_options`` completely
+    when it was the only key."""
+    seen_payloads: list[dict] = []
+
+    async def transport(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(payload)
+        if "continuous_usage_stats" in (payload.get("stream_options") or {}):
+            return httpx.Response(
+                422,
+                json={
+                    "detail": [
+                        {
+                            "loc": ["body", "stream_options", "continuous_usage_stats"],
+                            "msg": "Extra inputs are not permitted",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            content=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+        )
+
+    backend = _started_backend(httpx.MockTransport(transport))
+    arguments = GenerationRequestArguments(
+        body={"model": "m", "stream_options": {"continuous_usage_stats": True}}
+    )
+    request_kwargs = {
+        "method": "POST",
+        "url": "http://localhost:8000/v1/chat/completions",
+        "json": {"model": "m", "stream_options": {"continuous_usage_stats": True}},
+    }
+
+    async def run():
+        try:
+            await _drain(
+                backend._resolve_streaming(
+                    GenerationRequest(),
+                    RequestInfo(request_id="req-1"),
+                    _RecordingHandler(),
+                    arguments,
+                    request_kwargs,
+                )
+            )
+        finally:
+            await backend._async_client.aclose()
+
+    asyncio.run(run())
+
+    assert len(seen_payloads) == 2
+    assert "stream_options" not in seen_payloads[1]
+    assert "stream_options" not in arguments.body
+    assert backend._strip_continuous_usage_stats is True
+
+
+def test_resolve_streaming_does_not_retry_unrelated_400_error():
+    """Unrelated HTTP 400 errors must surface immediately without retrying."""
+    calls = 0
+
+    async def transport(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "The input is longer than the model's context length.",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
+
+    backend = _started_backend(httpx.MockTransport(transport))
+    request_info = RequestInfo(request_id="req-1")
+    arguments = GenerationRequestArguments(
+        body={
+            "model": "m",
+            "stream_options": {
+                "include_usage": True,
+                "continuous_usage_stats": True,
+            },
+        }
+    )
+    request_kwargs = {
+        "method": "POST",
+        "url": "http://localhost:8000/v1/chat/completions",
+        "json": {
+            "model": "m",
+            "stream_options": {
+                "include_usage": True,
+                "continuous_usage_stats": True,
+            },
+        },
+    }
+
+    async def run():
+        try:
+            await _drain(
+                backend._resolve_streaming(
+                    GenerationRequest(),
+                    request_info,
+                    _RecordingHandler(),
+                    arguments,
+                    request_kwargs,
+                )
+            )
+        finally:
+            await backend._async_client.aclose()
+
+    with pytest.raises(RuntimeError, match="longer than the model's context length"):
+        asyncio.run(run())
+
+    assert calls == 1
+    assert backend._strip_continuous_usage_stats is False
+    assert request_info.timings.request_end is not None
