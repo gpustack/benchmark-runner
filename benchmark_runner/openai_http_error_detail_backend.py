@@ -38,6 +38,10 @@ Adjustments in this module:
    for why this needs no guidellm changes.
 6) Split streaming responses only on SSE line endings (CR, LF, CRLF), preserving
    Unicode line separators inside JSON strings.
+7) Adaptively strip GuideLLM's vLLM-specific ``stream_options.continuous_usage_stats``
+   when an OpenAI-compatible server rejects it with HTTP 400/422, retrying once
+   with standard ``stream_options.include_usage`` preserved and omitting the
+   unsupported field on subsequent requests from the same backend instance.
 
 guidellm 0.7.x vs 0.6.0:
 - Backend config is stored on ``self._args`` (an ``OpenAIHTTPBackendArgs``), not as
@@ -68,8 +72,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any, Literal
 
 import httpx
@@ -90,6 +96,7 @@ from guidellm.schemas import (
 
 ERROR_DETAIL_BACKEND_TYPE = "openai_http_error_detail"
 MAX_ERROR_DETAIL_LENGTH = 2048
+logger = logging.getLogger(__name__)
 
 # Extra field stamped onto ``RequestInfo.timings`` carrying this request's ITL
 # samples in milliseconds. NOT a declared guidellm field -- ``RequestTimings``
@@ -266,6 +273,10 @@ class OpenAIHTTPErrorDetailBackend(OpenAIHTTPBackend):
     supports selecting a custom request handler via ``request_handlers``.
     """
 
+    def __init__(self, arguments: OpenAIHTTPErrorDetailBackendArgs):
+        super().__init__(arguments)
+        self._strip_continuous_usage_stats = False
+
     def _resolve_handler_overrides(
         self,
     ) -> dict[str, type[OpenAIRequestHandler]] | None:
@@ -314,7 +325,89 @@ class OpenAIHTTPErrorDetailBackend(OpenAIHTTPBackend):
         overrides = self._resolve_handler_overrides()
         if overrides and self._args.request_format in overrides:
             request_handler = overrides[self._args.request_format]()
+        if self._strip_continuous_usage_stats:
+            self._drop_continuous_usage_stats(arguments, request_kwargs)
         return request_handler, arguments, request_kwargs
+
+    @staticmethod
+    def _drop_continuous_usage_stats_from_body(body: Any) -> bool:
+        """Remove ``stream_options.continuous_usage_stats`` from a request body."""
+        if not isinstance(body, dict):
+            return False
+        stream_options = body.get("stream_options")
+        if (
+            not isinstance(stream_options, dict)
+            or "continuous_usage_stats" not in stream_options
+        ):
+            return False
+        stream_options.pop("continuous_usage_stats", None)
+        if not stream_options:
+            body.pop("stream_options", None)
+        return True
+
+    @classmethod
+    def _drop_continuous_usage_stats(
+        cls,
+        arguments: GenerationRequestArguments,
+        request_kwargs: dict[str, Any],
+    ) -> bool:
+        """Keep ``arguments.body`` and ``request_kwargs['json']`` in sync."""
+        removed_args = cls._drop_continuous_usage_stats_from_body(arguments.body)
+        removed_json = cls._drop_continuous_usage_stats_from_body(
+            request_kwargs.get("json")
+        )
+        return removed_args or removed_json
+
+    def _should_retry_without_continuous_usage_stats(
+        self,
+        status_code: int,
+        err_msg: str,
+        arguments: GenerationRequestArguments,
+        request_kwargs: dict[str, Any],
+    ) -> bool:
+        """Return True when the server rejected ``continuous_usage_stats``."""
+        if status_code not in (400, 422):
+            return False
+        if "continuous_usage_stats" not in err_msg.lower():
+            return False
+        return self._drop_continuous_usage_stats(arguments, request_kwargs)
+
+    @asynccontextmanager
+    async def _open_streaming_response(
+        self,
+        request_info: RequestInfo,
+        arguments: GenerationRequestArguments,
+        request_kwargs: dict[str, Any],
+    ) -> AsyncIterator[httpx.Response]:
+        """Open a streaming response, retrying once without ``continuous_usage_stats``
+        if the server rejects that vLLM-specific field."""
+        if self._async_client is None:
+            raise RuntimeError("Backend not started up for process.")
+
+        for attempt in range(2):
+            request_info.timings.request_start = time.time()
+            async with self._async_client.stream(
+                **request_kwargs,
+                extensions={"trace": self._trace_request_start(request_info)},
+            ) as stream:
+                if not stream.is_error:
+                    if attempt == 1 and not self._strip_continuous_usage_stats:
+                        self._strip_continuous_usage_stats = True
+                        logger.warning(
+                            "Server rejected stream_options.continuous_usage_stats; "
+                            "omitting it on subsequent requests for this backend instance."
+                        )
+                    yield stream
+                    return
+                err_msg = await format_http_error_response(
+                    stream, fallback="request failed"
+                )
+                if attempt == 0 and self._should_retry_without_continuous_usage_stats(
+                    stream.status_code, err_msg, arguments, request_kwargs
+                ):
+                    continue
+                request_info.timings.request_end = time.time()
+                raise RuntimeError(err_msg)
 
     async def _resolve_non_streaming(
         self,
@@ -407,19 +500,9 @@ class OpenAIHTTPErrorDetailBackend(OpenAIHTTPBackend):
         itl_timestamps: list[float] = []
 
         try:
-            request_info.timings.request_start = time.time()
-
-            async with self._async_client.stream(
-                **request_kwargs,
-                extensions={"trace": self._trace_request_start(request_info)},
+            async with self._open_streaming_response(
+                request_info, arguments, request_kwargs
             ) as stream:
-                if stream.is_error:
-                    request_info.timings.request_end = time.time()
-                    raise RuntimeError(
-                        await format_http_error_response(
-                            stream, fallback="request failed"
-                        )
-                    )
                 end_reached = False
 
                 async for chunk in self._aiter_lines(stream):
