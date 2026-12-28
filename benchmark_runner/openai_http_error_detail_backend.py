@@ -72,6 +72,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -95,6 +96,7 @@ from guidellm.schemas import (
 
 ERROR_DETAIL_BACKEND_TYPE = "openai_http_error_detail"
 MAX_ERROR_DETAIL_LENGTH = 2048
+logger = logging.getLogger(__name__)
 
 # Extra field stamped onto ``RequestInfo.timings`` carrying this request's ITL
 # samples in milliseconds. NOT a declared guidellm field -- ``RequestTimings``
@@ -368,10 +370,7 @@ class OpenAIHTTPErrorDetailBackend(OpenAIHTTPBackend):
             return False
         if "continuous_usage_stats" not in err_msg.lower():
             return False
-        if not self._drop_continuous_usage_stats(arguments, request_kwargs):
-            return False
-        self._strip_continuous_usage_stats = True
-        return True
+        return self._drop_continuous_usage_stats(arguments, request_kwargs)
 
     @asynccontextmanager
     async def _open_streaming_response(
@@ -392,6 +391,12 @@ class OpenAIHTTPErrorDetailBackend(OpenAIHTTPBackend):
                 extensions={"trace": self._trace_request_start(request_info)},
             ) as stream:
                 if not stream.is_error:
+                    if attempt == 1 and not self._strip_continuous_usage_stats:
+                        self._strip_continuous_usage_stats = True
+                        logger.warning(
+                            "Server rejected stream_options.continuous_usage_stats; "
+                            "omitting it on subsequent requests for this backend instance."
+                        )
                     yield stream
                     return
                 err_msg = await format_http_error_response(
